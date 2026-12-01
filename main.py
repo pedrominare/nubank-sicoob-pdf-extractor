@@ -21,7 +21,7 @@ def main():
         "-o",
         "--out",
         default=None,
-        help="Caminho do arquivo de saída (default: mesmo nome do PDF com extensăo do formato)",
+        help="Caminho do arquivo de saída (default: mesmo nome do PDF com extensão do formato)",
     )
     
     parser.add_argument(
@@ -55,12 +55,12 @@ def main():
     if not args.pdf:
         args.pdf = input("Informe o caminho do PDF: ").strip().strip('"')
         if not args.pdf:
-            raise SystemExit("PDF năo informado.")
+            raise SystemExit("PDF não informado.")
     
 
     pdf_path = Path(args.pdf).expanduser()
     if not pdf_path.exists():
-        raise SystemExit(f"Arquivo năo encontrado: {pdf_path}")
+        raise SystemExit(f"Arquivo não encontrado: {pdf_path}")
 
     out_path = Path(args.out) if args.out else pdf_path.with_suffix(f".{args.format}")
 

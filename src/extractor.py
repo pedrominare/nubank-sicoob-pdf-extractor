@@ -50,13 +50,19 @@ class NubankTransactionsExtractor:
     }
 
     DATE_RE = re.compile(r"^(?P<dd>\d{2})\s+(?P<mon>[A-Z]{3})\b")
-    # captura "R$ 1.234,56" e também "?R$ 3,94" / "-R$ 3,94"
+    # BEGIN fix-nubank-sinal-menos-unicode
+    # O Nubank usa o sinal de menos tipográfico U+2212 ("−R$ 3,94") em estornos, "IOF de volta"
+    # e pagamentos. O "?" antigo era esse caractere corrompido pela conversão iso-8859-1 -> utf-8;
+    # sem reconhecer o "−", esses valores saíam positivos.
+    NEG_SIGNS = ("-", "−", "?")
+    # captura "R$ 1.234,56" e também "−R$ 3,94" / "-R$ 3,94"
     VALUE_RE = re.compile(
-        r"(?P<sign>[?-]?)\s*R\$\s*(?P<num>\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})"
+        r"(?P<sign>[−?-]?)\s*R\$\s*(?P<num>\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})"
     )
     ONLY_BRL_LINE_RE = re.compile(
-        r"^(?P<sign>[?-]?)\s*R\$\s*(?P<num>\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})\s*$"
+        r"^(?P<sign>[−?-]?)\s*R\$\s*(?P<num>\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})\s*$"
     )
+    # END fix-nubank-sinal-menos-unicode
 
     def __init__(self, statement_year: int = 2026, holder_name: str | None = "Nome do Titular"):
         self.statement_year = statement_year
@@ -253,7 +259,9 @@ class NubankTransactionsExtractor:
 
     @staticmethod
     def _brl_to_str(sign: str, num: str) -> str:
-        sign = "-" if sign in ("-", "?") else ""
+        # BEGIN fix-nubank-sinal-menos-unicode
+        sign = "-" if sign and sign in NubankTransactionsExtractor.NEG_SIGNS else ""
+        # END fix-nubank-sinal-menos-unicode
         return f"{sign}R$ {num}"
 
     @staticmethod
@@ -262,8 +270,10 @@ class NubankTransactionsExtractor:
         if not valor or not str(valor).strip():
             return None
         s = str(valor).strip()
-        sign = -1.0 if s.startswith("-") or s.startswith("?") else 1.0
-        s = s.lstrip("?-").strip()
+        # BEGIN fix-nubank-sinal-menos-unicode
+        sign = -1.0 if s.startswith(NubankTransactionsExtractor.NEG_SIGNS) else 1.0
+        s = s.lstrip("".join(NubankTransactionsExtractor.NEG_SIGNS)).strip()
+        # END fix-nubank-sinal-menos-unicode
         s = s.replace("R$", "").strip()
         s = s.replace(".", "").replace(",", ".")
         try:
@@ -275,7 +285,9 @@ class NubankTransactionsExtractor:
     def _clean_desc(s: str) -> str:
         s = s.strip()
         # remove máscara do cartão "???? 1234" etc
-        s = re.sub(r"^?{4}\s+\d{4}\s+", "", s)
+        # CHANGE BEGIN: fix regex "nothing to repeat" on literal '?'
+        s = re.sub(r"^[\?\*]{4}\s+\d{4}\s+", "", s)
+        # CHANGE END
         return re.sub(r"\s+", " ", s).strip()
 
     def _pick_brl_value_from_line(self, line: str) -> str:
@@ -381,7 +393,10 @@ class NubankTransactionsExtractor:
 
         last = matches[-1]
         if last.end() == len(desc):
-            return desc[: last.start()].rstrip()
+            # BEGIN fix-nubank-sinal-menos-unicode
+            # evita sobrar um "−" solto no fim da descrição (ex.: 'IOF de volta de X −')
+            return desc[: last.start()].rstrip().rstrip("−-").rstrip()
+            # END fix-nubank-sinal-menos-unicode
         return desc
 
 class SicoobCardStatementExtractor:
@@ -624,22 +639,26 @@ class SantanderCardStatementExtractor:
     DATE_DDMMYYYY_RE = re.compile(r"\b(?P<dd>\d{2})/(?P<mm>\d{2})/(?P<yyyy>\d{4})\b")
     LAST_VALUE_RE = re.compile(r"(?P<num>-?\d{1,3}(?:\.\d{3})*,\d{2})\s*$")
 
+    # BEGIN: fix Santander — parcela NN/MM não pode ser âncora de split; valores negativos (créditos)
     # linha de compra típica (compra opcional, parcela opcional)
     # exemplos:
     # - "3 11/04 MED*FACIL 141,80"
     # - "2 03/04 MP*DECOMOBILIDF 01/12 499,24"
     # - "14/04 PGTO BOLETO 430,38"
+    # - "30/06 PAGAMENTO DE FATURA-INTERNET -3.749,65"
     LINE_RE = re.compile(
         r"^(?:(?P<compra>\d+)\s+)?"
         r"(?P<dd>\d{2})/(?P<mm>\d{2})\s+"
         r"(?P<desc>.+?)\s+"
         r"(?:(?P<parc>\d{2}/\d{2})\s+)?"
-        r"(?P<brl>\d{1,3}(?:\.\d{3})*,\d{2})"
-        r"(?:\s+(?P<usd>\d{1,3}(?:\.\d{3})*,\d{2}))?\s*$"
+        r"(?P<brl>-?\d{1,3}(?:\.\d{3})*,\d{2})"
+        r"(?:\s+(?P<usd>-?\d{1,3}(?:\.\d{3})*,\d{2}))?\s*$"
     )
 
-    # encontra inícios de registros (inclui "compra" se existir)
-    SPLIT_ANCHOR_RE = re.compile(r"(?:(?<=\s)|^)(?:\d+\s+)?\d{2}/\d{2}\b")
+    # Nova compra colada só após valor monetário (ex.: "... 50,45 3 22/04 ...").
+    # Não usar qualquer dd/mm: a parcela (04/12) tem o mesmo formato e quebrava a linha.
+    SPLIT_ANCHOR_RE = re.compile(r"(?<=\d,\d{2})\s+(?:(?:\d+)\s+)?\d{2}/\d{2}\b")
+    # END: fix Santander — âncora de split / valor negativo
 
     def __init__(self, statement_year: int = 2026):
         self.statement_year = statement_year
@@ -768,7 +787,13 @@ class SantanderCardStatementExtractor:
                             if parc:
                                 desc = f"{desc} {parc}".strip()
 
-                            val = f"R$ {mrow.group('brl')}"
+                            # BEGIN: normaliza crédito (valor negativo) para "-R$ x,xx"
+                            brl = mrow.group("brl")
+                            if brl.startswith("-"):
+                                val = f"-R$ {brl[1:]}"
+                            else:
+                                val = f"R$ {brl}"
+                            # END: normaliza crédito
                             current = TransactionRow(data=d_iso, descricao=desc, valor=val)
                             continue
 
@@ -815,28 +840,30 @@ class SantanderCardStatementExtractor:
         O pdfplumber às vezes "cola" duas linhas de compra numa única linha, por exemplo:
         "3 21/04 ... 50,45 3 22/04 ... 18,00"
         Esta função divide a string em partes candidatas para parsing.
+
+        Âncoras só após um valor (R$ ...,xx); assim "04/12" de parcela não vira split.
         """
+        # BEGIN: split só após valor monetário
         s = line.strip()
         if not s:
             return []
 
         anchors = list(self.SPLIT_ANCHOR_RE.finditer(s))
-        if len(anchors) <= 1:
+        if not anchors:
             return [s]
 
-        # divide em todos os inícios de data (a partir do segundo)
         parts: list[str] = []
         start = 0
-        for a in anchors[1:]:
-            idx = a.start()
-            chunk = s[start:idx].strip()
+        for a in anchors:
+            chunk = s[start:a.start()].strip()
             if chunk:
                 parts.append(chunk)
-            start = idx
+            start = a.start()
         tail = s[start:].strip()
         if tail:
             parts.append(tail)
         return parts
+        # END: split só após valor monetário
 
     def _extract_detail_lines(self, page) -> list[str]:
         """
@@ -960,8 +987,10 @@ class XlsxWriter:
             return None
 
         s = valor.strip()
-        sign = -1 if s.startswith("-") or s.startswith("?") else 1
-        s = s.lstrip("?-").strip()
+        # BEGIN fix-nubank-sinal-menos-unicode
+        sign = -1 if s.startswith(("-", "−", "?")) else 1
+        s = s.lstrip("-−?").strip()
+        # END fix-nubank-sinal-menos-unicode
         s = s.replace("R$", "").strip()
 
         # remove separador de milhar "." e troca decimal "," -> "."
